@@ -1,6 +1,6 @@
 package {
     name = "inference_onnx"
-    version = "0.2.0"
+    version = "0.2.1"
     license = "MIT"
     edition = "2026"
     description = "K1721 K 模型执行后端 (科学计算与智能 / 模型推理)"

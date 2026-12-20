@@ -9,5 +9,6 @@ fn main() { let model = "\x08\x0a\x3a\xae\x01\x0a\x1a\x0a\x01\x58\x0a\x01\x57\x1
     }
     assert(inference_onnx::onnx_diagnostic(inference_onnx::run_model(bad, x[..], y[..], 2048, stats, error)) == "unsupported node" && error[..] == "activation");
     for n in model.len { assert(inference_onnx::run_model(model[0..n], x[..], y[..], 2048, stats, error) != 0 && y[1] == 17.0 && stats.nodes == 3); }
+    assert(inference_onnx::run_model("\x09\x00\x00\x00\x00\x00\x00\x00\x00", x[..], y[..], 2048, stats, error) != 0);
     assert(inference_onnx::run_model(model, x[0..1], y[..], 2048, stats, error) == 3); print("E2E OK");
 }
