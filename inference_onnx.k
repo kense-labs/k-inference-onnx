@@ -5,9 +5,14 @@ import binary;
 import math;
 import .internal.proto;
 struct Stats { nodes: i64 = 0, workspace: i64 = 0, elapsed_ns: i64 = 0, }
-fn onnx_diagnostic(rc: i64) -> const u8[:] {
+inline fn onnx_diagnostic(rc: i64) -> const u8[:] {
     let msg = ["ok", "invalid model", "unsupported node", "invalid shape", "workspace exhausted", "non-finite value"];
     if rc < 0 || rc >= msg.len { return "unknown"; } return msg[rc];
+}
+inline fn load_f32le(raw: const u8[:], off: i64) -> f32 {
+    let w = raw[off..off + 4];
+    let bits = (w[0] as u32) | ((w[1] as u32) << 8) | ((w[2] as u32) << 16) | ((w[3] as u32) << 24);
+    return binary::f32_of_bits(bits);
 }
 fn run_model(model: const u8[:], x: const f32[:], y: f32[:], limit: i64, stats: Stats&, error: u8[>..]&) -> i64 {
     let start = clock_ns();
@@ -25,6 +30,7 @@ fn run_model(model: const u8[:], x: const f32[:], y: f32[:], limit: i64, stats: 
     var a: f32[256] = [0.0; 256]; var b: f32[256] = [0.0; 256]; var width = x.len;
     for v, i in x { if !is_finite(v) { return 5; } a[i] = v; }
     let nodes = proto::count(g, 1);
+    let inits = proto::count(g, 5);
     for i in nodes {
         let node = proto::get(graph, g, 1, i); var d = proto::Message { .. }; if !proto::parse(node, d) { return 1; }
         let op = proto::get(node, d, 4, 0); let name = proto::get(node, d, 3, 0); let dest = proto::get(node, d, 2, 0);
@@ -33,32 +39,46 @@ fn run_model(model: const u8[:], x: const f32[:], y: f32[:], limit: i64, stats: 
         if dest.len == 0 || proto::count(d, 2) != 1 || proto::get(node, d, 1, 0) != current[..] { return 3; }
         if op == "Relu" {
             if proto::count(d, 1) != 1 { return 3; }
-            for j in width { if a[j] < 0.0 { a[j] = 0.0; } }
+            let wlim = min(width, 256);
+            for j in wlim { if a[j & 255] < 0.0 { a[j & 255] = 0.0; } }
         } else {
             if proto::count(d, 1) != 2 { return 3; }
             let key = proto::get(node, d, 1, 1); var found = false;
-            for j in proto::count(g, 5) {
+            let is_matmul = op == "MatMul";
+            for j in inits {
                 let tensor = proto::get(graph, g, 5, j); var t = proto::Message { .. }; if !proto::parse(tensor, t) { return 1; }
                 if proto::get(tensor, t, 8, 0) != key { continue; }
                 if found || key.len == 0 || proto::number(t, 2, 0) != 1 { return 1; } found = true;
-                let raw = proto::get(tensor, t, 9, 0); let cols = if op == "MatMul" { proto::number(t, 1, 1) } else { width };
-                let rows = if op == "MatMul" { width } else { 1 };
-                if cols < 1 || cols > 256 || proto::number(t, 1, 0) != width || proto::count(t, 1) != (if op == "MatMul" { 2 } else { 1 }) || raw.len != 4 * rows * cols { return 3; }
-                for c in cols {
-                    var sum: f32 = 0.0;
+                let raw = proto::get(tensor, t, 9, 0); let cols = if is_matmul { proto::number(t, 1, 1) } else { width };
+                let rows = if is_matmul { width } else { 1 };
+                if cols < 1 || cols > 256 || proto::number(t, 1, 0) != width || proto::count(t, 1) != (if is_matmul { 2 } else { 1 }) || raw.len != 4 * rows * cols { return 3; }
+                if is_matmul {
+                    for c in cols { b[c & 255] = 0.0; }
                     for r in rows {
-                        let v, ok = binary::read_f32le(raw, (r * cols + c) * 4); if !ok || !is_finite(v) { return 5; }
-                        if op == "Add" { sum = a[c] + v; } else { sum += a[r] * v; }
+                        let ar = a[r & 255]; let row_base = (r * cols) << 2;
+                        for c in cols {
+                            let v = load_f32le(raw, row_base + (c << 2));
+                            if !is_finite(v) { return 5; }
+                            b[c & 255] += ar * v;
+                        }
                     }
-                    if !is_finite(sum) { return 5; } b[c] = sum;
+                    for c in cols { if !is_finite(b[c & 255]) { return 5; } a[c & 255] = b[c & 255]; }
+                } else {
+                    for c in cols {
+                        let v = load_f32le(raw, c << 2);
+                        if !is_finite(v) { return 5; }
+                        let sum = a[c & 255] + v;
+                        if !is_finite(sum) { return 5; }
+                        a[c & 255] = sum;
+                    }
                 }
-                width = cols; for c in cols { a[c] = b[c]; }
+                width = cols;
             }
             if !found { return 1; }
         }
         current.resize(0); current.append(dest);
     }
     if !proto::parse(output, info) || current[..] != proto::get(output, info, 1, 0) || width != y.len { return 3; }
-    for i in width { y[i] = a[i]; }
+    for i in y.len { y[i] = a[i & 255]; }
     stats = Stats { nodes: nodes, workspace: 2048, elapsed_ns: clock_ns() - start }; return 0;
 }
